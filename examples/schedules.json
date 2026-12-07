@@ -1,0 +1,13 @@
+{
+  "schedules": [
+    {
+      "name": "nightly-invoice",
+      "cron": "0 3 * * *",
+      "goal": "Download yesterday's invoice and confirm the total",
+      "start_url": "https://example.com/account",
+      "enabled": true,
+      "last_run": null,
+      "last_status": null
+    }
+  ]
+}

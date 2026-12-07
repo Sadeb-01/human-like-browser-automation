@@ -1,0 +1,17 @@
+{
+  "type": "object",
+  "required": ["products"],
+  "properties": {
+    "products": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "price"],
+        "properties": {
+          "name": {"type": "string"},
+          "price": {"type": "string"}
+        }
+      }
+    }
+  }
+}

@@ -1,19 +1,18 @@
-version: '3.8'
-
 services:
-  browser-automation:
+  agent:
     build: .
-    container_name: human_browser_automation
-    volumes:
-      - ./screenshots:/app/screenshots
-      - ./logs:/app/logs
+    image: human-like-browser-automation:latest
+    env_file:
+      - .env
     environment:
-      - VLM_PROVIDER=deepseek
-      - VLM_MODEL=deepseek-vl2
-      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY}
-      - BROWSER_HEADLESS=false
-      - USE_XVFB=true
-      - XVFB_DISPLAY=:99
-      - XVFB_WIDTH=1920
-      - XVFB_HEIGHT=1080
-    restart: unless-stopped
+      HBA_MEMORY_DB: /data/memory.db
+      HBA_RUNS_DIR: /data/runs
+      HBA_SCREENSHOTS_DIR: /data/screenshots
+    volumes:
+      - ./data:/data
+      - ./skills:/app/skills
+    # Example task; override on the command line:
+    #   docker compose run --rm agent run "..." --url https://example.com
+    command: ["--help"]
+    shm_size: "1gb"
+    restart: "no"
