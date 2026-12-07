@@ -60,6 +60,15 @@ FILES = """<!doctype html>
 """
 
 
+JS = """<!doctype html>
+<html><head><title>JS</title></head><body>
+  <h1>JS page</h1>
+  <button id="load" onclick="fetch('/api/products').then(function(r){return r.json()}).then(function(d){document.getElementById('out').textContent=d.products[0].name})">Load products</button>
+  <p id="out">Nothing yet</p>
+</body></html>
+"""
+
+
 class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):  # silence the test output
         pass
@@ -76,6 +85,18 @@ class _Handler(BaseHTTPRequestHandler):
             email = parse_qs(parsed.query).get("email", ["guest"])[0]
             body = f"<html><head><title>Dashboard</title></head><body><h1 id='welcome'>Welcome, {email}</h1><a href='/'>Log out</a></body></html>"
             return self._send(body, "text/html")
+        if parsed.path == "/api/products":
+            import json
+
+            payload = json.dumps({"products": [{"name": "Widget", "price": 19}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return None
+        if parsed.path == "/js":
+            return self._send(JS, "text/html")
         if parsed.path == "/report.csv":
             payload = b"name,price\nWidget,19\nGadget,29\n"
             self.send_response(200)

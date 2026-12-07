@@ -48,6 +48,7 @@ class Brain:
         self._client = client
         self.total_tokens = 0
         self.calls = 0
+        self.active_model = self.config.model
 
     def _get_client(self):
         if self._client is None:
@@ -150,7 +151,27 @@ class Brain:
         if self.config.reasoning_effort:
             payload["reasoning_effort"] = self.config.reasoning_effort
         cap = max_tokens or self.config.max_tokens
+        return await self._chat_with_fallback(client, payload, cap)
 
+    async def _chat_with_fallback(self, client: Any, payload: dict[str, Any], cap: int) -> Any:
+        """Try the primary model, then each fallback, each with its own retries."""
+        candidates = [self.config.model] + [m for m in self.config.fallback_models if m != self.config.model]
+        failures: list[str] = []
+        for model in candidates:
+            try:
+                response = await self._chat_model(client, payload, cap, model)
+                if model != self.active_model:
+                    system_logger.info("Switched to model %s", model)
+                self.active_model = model
+                return response
+            except BrainError as exc:
+                failures.append(f"{model}: {exc}")
+                if model != candidates[-1]:
+                    system_logger.warning("Model %s exhausted; trying the next fallback", model)
+        raise BrainError("All models failed: " + " | ".join(failures))
+
+    async def _chat_model(self, client: Any, payload: dict[str, Any], cap: int, model: str) -> Any:
+        payload["model"] = model
         last_error: Exception | None = None
         for attempt in range(1, self.config.max_retries + 2):
             try:

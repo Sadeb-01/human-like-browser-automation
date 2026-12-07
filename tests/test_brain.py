@@ -90,3 +90,53 @@ async def test_scripted_policy_replays_and_finishes():
     assert first.tool_calls[0].name == "click"
     assert second.content == "finished"
     assert isinstance(second, Decision)
+
+
+def _response(text: str = "hello"):
+    from types import SimpleNamespace
+
+    message = SimpleNamespace(content=text, tool_calls=[])
+    return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")], usage=None)
+
+
+@pytest.mark.asyncio
+async def test_fallback_chain_switches_models():
+    from types import SimpleNamespace
+
+    from hba.config import BrainConfig
+
+    class Completions:
+        def __init__(self):
+            self.seen = []
+
+        async def create(self, **kwargs):
+            self.seen.append(kwargs["model"])
+            if kwargs["model"] == "primary":
+                raise RuntimeError("503 service unavailable")
+            return _response("from fallback")
+
+    completions = Completions()
+    client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    config = BrainConfig(model="primary", fallback_models=["secondary", "primary"], max_retries=0)
+    brain = Brain(config, client=client)
+    decision = await brain.decide([{"role": "user", "content": "hi"}], [])
+    assert decision.content == "from fallback"
+    assert completions.seen == ["primary", "secondary"]
+    assert brain.active_model == "secondary"
+
+
+@pytest.mark.asyncio
+async def test_all_models_failing_raises_brain_error():
+    from types import SimpleNamespace
+
+    from hba.config import BrainConfig
+    from hba.errors import BrainError
+
+    class Completions:
+        async def create(self, **kwargs):
+            raise RuntimeError("401 invalid key")
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+    brain = Brain(BrainConfig(model="a", fallback_models=["b"], max_retries=0), client=client)
+    with pytest.raises(BrainError, match="All models failed"):
+        await brain.decide([{"role": "user", "content": "hi"}], [])

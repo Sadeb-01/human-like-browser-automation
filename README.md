@@ -26,7 +26,7 @@ Welcome, buyer@example.com
 | Capability | How it works |
 |---|---|
 | **Perception** | Every turn, each interactive element gets a stable `[id]`, and the agent receives URL, title, scroll position, element list and page text. No pixel guessing, so clicks survive scrolling and responsive layout. |
-| **Actions** | 18 tools: click, type, press, scroll, select, hover, extract text, screenshot, wait, back, tabs, remember, recall, plan, use/create skill, ask a human, finish. |
+| **Actions** | 22 tools: click, type, type a secret, press, scroll, select, hover, upload, run JS, read network responses, extract text, screenshot, wait, back, tabs, remember, recall, plan, use/create skill, ask a human, finish. |
 | **Memory** | SQLite store of tasks, every step, durable facts (full-text search) and learned skills. A new session can recall what an earlier one found. |
 | **Skills** | Named procedures in plain Markdown (login, fill-form, extract-table, download-file). Relevant ones are offered in the prompt; the agent can write new ones it learns. |
 | **Recovery** | Tool errors are fed back to the model instead of killing the run; repeated failures trigger a strategy change or a clean stop. Every step is traced to `runs/<task>/trace.jsonl`. |
@@ -35,6 +35,18 @@ Welcome, buyer@example.com
 | **Safety** | Scheme blocking, domain allow/block lists, private-network blocking, per-minute rate limiting, password redaction in logs and traces. |
 | **Stealth** | `navigator.webdriver` hidden, seeded and *stable* canvas/WebGL noise, WebGL vendor spoofing, text-metric jitter, proxy support, human-like pointer curves and keystroke timing. |
 | **Docker** | Playwright-based image, Xvfb for headed runs on a server, compose file with persistent data. |
+| **Set-of-marks vision** | With a vision model, the screenshot is annotated with numbered boxes that match the snapshot ids, so the model can point at what it sees instead of guessing coordinates. |
+| **DOM diffing** | After the first step the agent receives only changed elements plus a one-line-per-element list of what stayed put — typically 60–80% fewer tokens per step. |
+| **Network capture** | XHR/fetch responses are recorded, so the agent can read the JSON an app renders instead of scraping the DOM for it (`network_log` tool). |
+| **Structured output** | Give the task a JSON Schema and `finish` must return `data` that validates against it; invalid payloads are bounced back to the model with the exact errors. |
+| **Model fallback chain** | `HBA_LLM_FALLBACK_MODELS=gpt-5-mini,deepseek-chat` — if the primary model errors out, the next one is tried before the run fails. |
+| **Approval policy engine** | Ordered rules on tool, element text and URL: `allow`, `deny` or `approve`. "Never click Delete", "ask before anything on bank.example.com". |
+| **Secrets vault** | `type_secret` types a named secret from env, JSON file, 1Password, HashiCorp Vault or AWS Secrets Manager — the model never sees the value. |
+| **Parallel fan-out** | `hba fanout` runs independent goals in separate browsers with bounded concurrency, one isolated context per task. |
+| **Record & replay** | Every run is a trace; `hba replay runs/<task>/trace.jsonl` re-executes it, re-finding elements by role and name so it survives layout shifts. |
+| **Scheduling & triggers** | `hba schedule add --cron "0 7 * * *"`, `hba scheduler` daemon, and `POST /hooks/<name>` webhooks for event-driven runs. |
+| **HTTP API + console** | `hba serve` exposes tasks, SSE event streaming, approvals and human answers, plus a browser console that shows the agent working live. |
+| **Sandboxed execution** | `hba sandbox-run` starts a container with a read-only root, no capabilities, memory/CPU/PID limits and an explicit environment and domain allow-list. |
 
 ---
 
@@ -186,6 +198,122 @@ steps:
 Drop it in `skills/`, or let the agent call `create_skill` — learned skills are
 written to `skills/learned/` and persisted in memory.
 
+## Structured output
+
+```bash
+hba run "List the products and prices" --url https://example.com/shop \
+        --schema schemas/products.json --json
+```
+
+`schemas/products.json` is a normal JSON Schema (type, required, properties,
+items, enum, min/max, pattern). When it is set, `finish` must include `data`; the
+agent validates it before ending and gets the validation errors back if it is
+wrong, so it retries instead of returning garbage.
+
+## Approval policy
+
+```json
+{
+  "default": "allow",
+  "rules": [
+    {"action": "deny",    "element": "(?i)delete|remove account", "reason": "destructive"},
+    {"action": "approve", "url": "bank\\.example\\.com", "reason": "money"},
+    {"action": "approve", "tool": "click", "element": "(?i)pay|checkout|transfer"}
+  ]
+}
+```
+
+Rules are checked top to bottom, first match wins; `tool`, `element` (regex on
+"role name") and `url` (regex) are optional conditions. `deny` stops the call,
+`approve` routes it through the confirmation hook (terminal, API or console).
+Pass it with `--approval-policy policy.json` or `HBA_APPROVAL_POLICY`.
+
+## Secrets
+
+```bash
+HBA_SECRETS_PROVIDER=file HBA_SECRETS_FILE=~/.hba/secrets.json hba run "Sign in to the dashboard"
+```
+
+```json
+{"SHOP_PASSWORD": "hunter2", "API_TOKEN": "..."}
+```
+
+Providers: `env` (default; `SHOP_PASSWORD` or with `HBA_SECRETS_PREFIX`),
+`file` (JSON, chmod 600), `1password` (`op read`), `vault` (KV v2,
+`HBA_SECRETS_*` addr/token via `build_store`), `aws` (Secrets Manager, `[aws]`
+extra). The agent calls `type_secret` with a name; only `***` is logged.
+
+## Parallel fan-out
+
+```bash
+hba fanout --goals-file goals.txt --url https://example.com --concurrency 4 --json
+```
+
+Each goal gets its own browser, context and memory task; one failing branch does
+not cancel the others, and results come back in input order.
+
+## Record and replay
+
+```bash
+hba replay runs/<task_id>/trace.jsonl --start-url https://example.com
+```
+
+Replay re-executes the recorded tool calls against a fresh browser. Element ids
+are positional, so they are re-resolved by role and accessible name (exact match,
+then fuzzy ≥0.6, then the only candidate of that role).
+
+## Scheduling and triggers
+
+```bash
+hba schedule add --name nightly --cron "0 3 * * *" \
+    --goal "Download yesterday's invoice" --url https://example.com/account
+hba schedule list
+hba scheduler --file schedules.json          # daemon, 30s poll
+hba schedule run --name nightly               # run once now
+```
+
+Cron is the standard 5-field form (`*`, lists, ranges, steps; day-of-month and
+day-of-week use cron's OR rule). A schedule never fires twice in the same minute,
+and state is persisted in the JSON file. With `hba serve`, `POST /hooks/nightly`
+fires it on demand — point your CI, cron or Zapier at it.
+
+## HTTP API and live console
+
+```bash
+pip install -e ".[api]"
+hba serve --port 8000        # open http://localhost:8000
+```
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /tasks` | Start a task: `{"goal": "...", "start_url": "...", "schema": {...}}` |
+| `GET /tasks`, `GET /tasks/{id}` | List / inspect tasks, steps, result, pending ask |
+| `GET /tasks/{id}/events` | Server-Sent Events: trace lines, approvals, status |
+| `POST /tasks/{id}/approve` | `{"allow": true}` for a confirmation request |
+| `POST /tasks/{id}/answer` | `{"text": "..."}` for an `ask_human` question |
+| `DELETE /tasks/{id}` | Cancel |
+| `POST /hooks/{name}` | Fire a named schedule |
+| `GET /health` | Liveness |
+
+Set `HBA_API_TOKEN` to require `Authorization: Bearer <token>` on write
+endpoints. The console page streams the agent's steps and puts Allow/Deny
+buttons next to each confirmation.
+
+## Sandboxed execution
+
+```bash
+docker build -t hba-agent:latest .
+hba sandbox-run "Summarise the pricing page" --url https://example.com \
+    --network none --allow-domain example.com --run-dir ./runs --dry-run
+```
+
+The container runs read-only with `--cap-drop ALL`,
+`--security-opt no-new-privileges`, memory/CPU/PID ceilings, a 256 MB `/tmp`
+tmpfs, and only the environment variables on the allow-list (`OPENAI_*`, `MODEL`)
+plus anything passed in `env`. Network egress is controlled outside the process:
+`--network none` for offline work, a docker network whose firewall only permits
+the allow-listed hosts, or an egress proxy. `--dry-run` prints the exact command.
+
 ## Configuration
 
 Everything is settable via `HBA_*` environment variables (see `.env.example`) or
@@ -202,6 +330,13 @@ the dataclasses in `hba/config.py`. The ones that matter most:
 | `HBA_PROXY` | — | Single proxy, or `HBA_PROXY_POOL` |
 | `HBA_ALLOWED_DOMAINS` | — | Empty = any public site |
 | `HBA_BLOCK_PRIVATE_NETWORKS` | `true` | Blocks localhost/10.x/192.168.x |
+| `HBA_LLM_FALLBACK_MODELS` | — | Comma-separated models tried after the primary fails |
+| `HBA_DIFF_SNAPSHOTS` | `true` | Send only changed elements after step one |
+| `HBA_SET_OF_MARKS` | `true` | Numbered boxes on vision screenshots |
+| `HBA_CAPTURE_NETWORK` | `true` | Record XHR/fetch JSON responses |
+| `HBA_APPROVAL_POLICY` | — | Inline JSON policy or a path to one |
+| `HBA_SECRETS_PROVIDER` | `env` | `env`, `file`, `1password`, `vault`, `aws` |
+| `HBA_API_TOKEN` | — | Bearer token required by `hba serve` write endpoints |
 
 ## Safety and legal use
 
@@ -216,19 +351,22 @@ manager, never in task text that gets logged.
 ## Tests
 
 ```bash
-pytest                      # 98 tests: unit, browser, and end-to-end agent runs
+pytest                      # 163 tests: unit, browser, API and end-to-end agent runs
 pytest -m llm               # optional live-model smoke test (needs a key)
 ruff check hba tests
 ```
 
 The suite runs a real Chromium against a local multi-page site: form submission,
 navigation, scrolling, tabs, dialogs, downloads, stealth verification, error
-recovery, memory recall, skill injection and resume.
+recovery, memory recall, skill injection, resume, DOM diffing, network capture,
+set-of-marks screenshots, structured output, approval policies, secrets, cron
+math, replay, fan-out and the HTTP API.
 
 ## Requirements
 
-Python 3.10+, Playwright, an OpenAI-compatible endpoint. Optional extras: `[ocr]`
-for image text fallback, `[osinput]` for true OS-level input via pyautogui.
+Python 3.10+, Playwright, an OpenAI-compatible endpoint. Optional extras: `[api]`
+for the HTTP server, `[aws]` for the Secrets Manager provider, `[ocr]` for image
+text fallback, `[osinput]` for true OS-level input via pyautogui.
 
 ## License
 

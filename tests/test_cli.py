@@ -62,3 +62,41 @@ def test_prompt_flags_parse():
 def test_models_subcommand_exists():
     args = build_parser().parse_args(["models"])
     assert args.command == "models"
+
+
+def test_new_subcommands_parse():
+    fanout = build_parser().parse_args(["fanout", "a", "b", "--concurrency", "2"])
+    assert fanout.goal == ["a", "b"] and fanout.concurrency == 2
+    replay = build_parser().parse_args(["replay", "trace.jsonl"])
+    assert replay.trace == "trace.jsonl"
+    schedule = build_parser().parse_args(["schedule", "add", "--name", "n", "--cron", "0 7 * * *",
+                                           "--goal", "g"])
+    assert schedule.action == "add"
+    assert build_parser().parse_args(["serve", "--port", "9000"]).port == 9000
+    sandbox = build_parser().parse_args(["sandbox-run", "g", "--dry-run"])
+    assert sandbox.dry_run is True
+
+
+def test_schedule_file_roundtrip(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    path = str(tmp_path / "schedules.json")
+    assert main(["schedule", "add", "--file", path, "--name", "nightly",
+                 "--cron", "0 3 * * *", "--goal", "fetch report"]) == 0
+    capsys.readouterr()
+    assert main(["schedule", "list", "--file", path]) == 0
+    assert "nightly" in capsys.readouterr().out
+    assert main(["schedule", "remove", "--file", path, "--name", "nightly"]) == 0
+    assert main(["schedule", "run", "--file", path, "--name", "nightly"]) == 1
+
+
+def test_schema_and_fallback_flags_load(tmp_path):
+    from hba.cli import _build_config
+
+    schema = tmp_path / "s.json"
+    schema.write_text('{"type": "object"}')
+    args = build_parser().parse_args(["run", "x", "--schema", str(schema),
+                                      "--fallback-models", "a, b", "--approval-policy", "p.json"])
+    config = _build_config(args)
+    assert config.result_schema == {"type": "object"}
+    assert config.brain.fallback_models == ["a", "b"]
+    assert config.approval_policy == "p.json"

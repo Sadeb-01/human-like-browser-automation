@@ -21,8 +21,10 @@ from hba.config import AgentConfig
 from hba.errors import BrainError, HBAError, SafetyViolation, TaskFailed
 from hba.logging_setup import configure_logging, reset_run_id, set_run_id, system_logger
 from hba.memory import Memory
+from hba.policy import ApprovalPolicy, build_policy
 from hba.prompts import PromptBuilder
 from hba.safety import SafetyGuard
+from hba.secrets import SecretStore, build_store
 from hba.skills import SkillRegistry
 from hba.tools import TOOL_SCHEMAS, HumanHook, Observation, ToolExecutor
 
@@ -37,6 +39,7 @@ class RunResult:
     tokens: int = 0
     run_dir: Path | None = None
     error: str | None = None
+    result: dict[str, Any] | None = None
     observations: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -49,6 +52,7 @@ class RunResult:
             "tokens": self.tokens,
             "run_dir": str(self.run_dir) if self.run_dir else None,
             "error": self.error,
+            "result": self.result,
         }
 
 
@@ -73,12 +77,21 @@ class Agent:
         self.skills = skills or SkillRegistry(self.config.memory.skills_dir, self.memory)
         self.browser = browser or BrowserSession(self.config.browser)
         self.safety = SafetyGuard(self.config.safety, confirm=confirm)
+        self.policy: ApprovalPolicy = build_policy(self.config.approval_policy)
+        self.secrets: SecretStore | None = None
+        if self.config.secrets_provider:
+            self.secrets = build_store(
+                self.config.secrets_provider,
+                file=self.config.secrets_file,
+                prefix=self.config.secrets_prefix,
+            )
         self.human = human
         self._owns_browser = browser is None
         self.prompt_builder = PromptBuilder(
             self.config.system_prompt, self.config.system_prompt_file, self.config.prompt_mode
         )
         self._vision = bool(self.config.brain.supports_vision)
+        self._last_snapshot: Snapshot | None = None
 
     # ------------------------------------------------------------------ public API
     async def run(
@@ -109,6 +122,7 @@ class Agent:
         result: RunResult | None = None
 
         self._vision = await self._resolve_vision()
+        self._last_snapshot = None
         system_logger.info("Task %s started: %s (vision=%s)", task_id, goal, self._vision)
         try:
             await self.browser.start()
@@ -121,7 +135,15 @@ class Agent:
                     )
 
             executor = ToolExecutor(
-                self.browser, self.memory, self.skills, self.safety, task_id, human=self.human
+                self.browser,
+                self.memory,
+                self.skills,
+                self.safety,
+                task_id,
+                human=self.human,
+                secrets=self.secrets,
+                policy=self.policy,
+                result_schema=self.config.result_schema,
             )
             history = self._initial_history(goal, start_url, resumed_from, executor)
             consecutive_errors = 0
@@ -142,7 +164,7 @@ class Agent:
 
                 messages = self._build_messages(history, observation_text, executor)
                 if self._vision:
-                    await self._attach_screenshot(messages)
+                    await self._attach_screenshot(messages, snapshot)
                 decision = await self.brain.decide(messages, TOOL_SCHEMAS)
                 steps_taken = step
 
@@ -173,7 +195,10 @@ class Agent:
                         self.memory.update_task(task_id, status="completed" if success else "failed",
                                                 summary=last_summary)
                         self._trace(trace_path, step, snapshot, decision, observations)
-                        result = self._finish(task_id, success, last_summary, step, started, run_dir)
+                        result = self._finish(
+                            task_id, success, last_summary, step, started, run_dir,
+                            result=observation.data.get("result"),
+                        )
                         return result
                     if observation.needs_human:
                         self._trace(trace_path, step, snapshot, decision, observations)
@@ -257,11 +282,20 @@ class Agent:
                 system_logger.warning("Vision detection failed: %s", exc)
         return False
 
-    async def _attach_screenshot(self, messages: list[dict[str, Any]]) -> None:
-        """Attach the current viewport to the last user turn as a JPEG data URL."""
+    async def _attach_screenshot(self, messages: list[dict[str, Any]], snapshot: Snapshot) -> None:
+        """Attach the current viewport to the last user turn as a JPEG data URL.
+
+        With set-of-marks enabled the image carries numbered boxes that match the
+        snapshot ids, which is the single biggest accuracy win for vision models.
+        """
         import base64
 
-        image = await self.browser.screenshot_bytes(quality=self.config.browser.screenshot_quality)
+        if self.config.browser.set_of_marks:
+            image = await self.browser.screenshot_with_marks(
+                snapshot, quality=self.config.browser.screenshot_quality
+            )
+        else:
+            image = await self.browser.screenshot_bytes(quality=self.config.browser.screenshot_quality)
         data_url = "data:image/jpeg;base64," + base64.b64encode(image).decode()
         text = messages[-1]["content"]
         messages[-1] = {
@@ -331,7 +365,15 @@ class Agent:
         }
 
     def _render_observation(self, snapshot: Snapshot) -> str:
-        text = snapshot.render(max_text=self.config.include_page_text_chars)
+        text = ""
+        previous = self._last_snapshot
+        if self.config.diff_snapshots and previous is not None:
+            text, ratio = snapshot.render_diff(previous)
+            if ratio > 0.6:  # the page was rewritten; a diff would be longer than a full render
+                text = ""
+        if not text:
+            text = snapshot.render(max_text=self.config.include_page_text_chars)
+        self._last_snapshot = snapshot
         if len(text) > self.config.max_snapshot_chars:
             text = text[: self.config.max_snapshot_chars] + "\n…[snapshot truncated]"
         return text
@@ -350,7 +392,10 @@ class Agent:
             "url": snapshot.url,
             "elements": len(snapshot.elements),
             "assistant": decision.content[:500],
-            "tool_calls": [{"name": c.name, "args": c.arguments} for c in decision.tool_calls],
+            "tool_calls": [
+                {"name": c.name, "args": c.arguments, "element": self._element_ref(snapshot, c.arguments)}
+                for c in decision.tool_calls
+            ],
             "observations": [
                 {"tool": o.tool, "ok": o.ok, "text": o.text[:500]} for o in observations
             ],
@@ -362,6 +407,18 @@ class Agent:
         except OSError as exc:  # pragma: no cover
             system_logger.warning("Could not write trace: %s", exc)
 
+    @staticmethod
+    def _element_ref(snapshot: Snapshot, args: dict[str, Any]) -> dict[str, str] | None:
+        """Record what an element id pointed at, so replay can re-resolve it later."""
+        element_id = args.get("element_id")
+        if element_id is None:
+            return None
+        try:
+            element = snapshot.element(int(element_id))
+        except (HBAError, KeyError, TypeError, ValueError):
+            return None
+        return {"role": element.role, "name": element.name, "type": element.type}
+
     def _finish(
         self,
         task_id: str,
@@ -371,6 +428,7 @@ class Agent:
         started: float,
         run_dir: Path,
         error: str | None = None,
+        result: dict[str, Any] | None = None,
     ) -> RunResult:
         duration = time.monotonic() - started
         tokens = getattr(self.brain, "total_tokens", 0)
@@ -386,6 +444,7 @@ class Agent:
             tokens=tokens,
             run_dir=run_dir,
             error=error,
+            result=result,
         )
 
     async def aclose(self) -> None:

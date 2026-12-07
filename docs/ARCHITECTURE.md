@@ -6,17 +6,25 @@
 |---|---|
 | `hba/config.py` | Typed dataclasses; `HBA_*` environment parsing with validation |
 | `hba/logging_setup.py` | Run-scoped logging, credential redaction |
-| `hba/browser.py` | Browser lifecycle, Xvfb, proxy, snapshots, element-id actions, tabs, dialogs, downloads |
+| `hba/browser.py` | Browser lifecycle, Xvfb, proxy, snapshots + diffs, set-of-marks screenshots, network capture, element-id actions, tabs, dialogs, downloads |
 | `hba/humanize.py` | Bezier pointer paths, keystroke timing; CDP or OS-level backends |
 | `hba/fingerprint.js` | Seeded, stable canvas/WebGL/text-metric patches |
 | `hba/prompts.py` | Admin prompt composition (append/override) + runtime blocks |
-| `hba/brain.py` | OpenAI-compatible client, tool calls, retries, model catalog, vision detection |
-| `hba/tools.py` | 18 tool schemas + executor; every tool returns an `Observation` |
+| `hba/brain.py` | OpenAI-compatible client, tool calls, retries, model fallback chain, model catalog, vision detection |
+| `hba/tools.py` | 22 tool schemas + executor (incl. `network_log`, `type_secret`); policy + schema checks; every tool returns an `Observation` |
 | `hba/memory.py` | SQLite: tasks, steps, facts (FTS5), skills |
 | `hba/skills.py` | Skill model, Markdown parsing, registry, persistence |
 | `hba/safety.py` | URL policy, private-network blocking, rate limiting, confirmation hooks |
-| `hba/agent.py` | The loop: snapshot → decide → act → observe → recover → finish |
-| `hba/cli.py` | `run`, `resume`, `tasks`, `skills`, `doctor` |
+| `hba/policy.py` | Approval rules (tool / element / URL → allow, deny, approve) |
+| `hba/secrets.py` | Secret providers (env, file, 1Password, Vault, AWS) + caching store |
+| `hba/schema.py` | Dependency-free JSON Schema subset for structured results |
+| `hba/agent.py` | The loop: snapshot → decide → act → observe → recover → finish; diffing, secrets, policy, structured results |
+| `hba/fanout.py` | Bounded-concurrency parallel tasks, one browser per task |
+| `hba/replay.py` | Trace loading, role+name element re-resolution, deterministic replay |
+| `hba/scheduler.py` | 5-field cron parser, schedule store, daemon loop |
+| `hba/runner.py` | Hardened `docker run` command construction for sandboxed tasks |
+| `hba/api.py` | FastAPI server: tasks, SSE events, approvals, answers, webhooks, console |
+| `hba/cli.py` | `run`, `resume`, `fanout`, `replay`, `schedule`, `scheduler`, `serve`, `sandbox-run`, `tasks`, `skills`, `models`, `doctor` |
 
 ## Decisions worth knowing
 
@@ -27,7 +35,18 @@ centre, so the input stream looks human while the action stays exact.
 
 **The browser is re-snapshotted every turn.** The model always reasons about the
 current page, and every action's effect is visible immediately. This is what lets the
-agent notice a failed submit or a blocking modal without being told.
+agent notice a failed submit or a blocking modal without being told. After the first
+step the snapshot is sent as a diff (changed elements in full, unchanged ones as
+`[id] name`); if more than 60% of the page changed, a full render is cheaper and wins.
+
+**Secrets never enter the transcript.** `type_secret` looks up a value in the
+configured provider and types it directly; the tool message says `***`. The model
+decides *which* credential to use, not what it is.
+
+**Policy is separate from tools.** The approval engine runs before every tool call,
+matching on tool name, the target element's "role name" and the current URL. `deny`
+short-circuits, `approve` forces the confirmation hook even for tools that are not
+statically sensitive.
 
 **Tools never raise.** A tool failure becomes an `Observation(ok=False, text=...)`
 that the model can react to. The loop only stops on a budget, a finish call, or N

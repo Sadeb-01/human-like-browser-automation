@@ -7,6 +7,7 @@ so tests and library users can build configs explicitly.
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -21,6 +22,24 @@ _FALSE = {"0", "false", "no", "off"}
 def _env(name: str, default: str | None = None) -> str | None:
     value = os.getenv(f"HBA_{name}")
     return default if value is None or value == "" else value
+
+
+def _env_json(name: str):
+    """An HBA_-prefixed JSON value, or a path to a JSON file, or None."""
+    raw = os.getenv(f"HBA_{name}")
+    if not raw or not raw.strip():
+        return None
+    raw = raw.strip()
+    if raw.startswith("{"):
+        return json.loads(raw)
+    return raw
+
+
+def _load_schema(value):
+    """A schema dict, a path to one, or None."""
+    if value is None or isinstance(value, dict):
+        return value
+    return json.loads(Path(value).read_text(encoding="utf-8"))
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -88,6 +107,15 @@ class BrowserConfig:
     # is more reliable and still passes actionability checks.
     use_os_input: bool = False
 
+    # Set-of-marks overlay for vision models
+    set_of_marks: bool = True
+    max_marks: int = 60
+
+    # Network capture (JSON responses)
+    capture_network: bool = True
+    network_log_size: int = 50
+    network_max_body_bytes: int = 512_000
+
     screenshots_dir: Path = Path("./screenshots")
     screenshot_on_step: bool = False
     # JPEG quality for per-step screenshots sent to a vision model.
@@ -132,6 +160,8 @@ class BrowserConfig:
             proxy_pool=_env_list("PROXY_POOL"),
             use_xvfb=_env_bool("USE_XVFB", False),
             use_os_input=_env_bool("USE_OS_INPUT", False),
+            set_of_marks=_env_bool("SET_OF_MARKS", True),
+            capture_network=_env_bool("CAPTURE_NETWORK", True),
             screenshots_dir=Path(_env("SCREENSHOTS_DIR", "./screenshots") or "./screenshots"),
             screenshot_on_step=_env_bool("SCREENSHOT_ON_STEP", False),
             screenshot_quality=_env_int("SCREENSHOT_QUALITY", 70),
@@ -155,6 +185,7 @@ class BrainConfig:
     reasoning_effort: str | None = None  # forwarded for OpenAI-family models
     organization: str | None = None  # OpenAI org id
     project: str | None = None  # OpenAI project id
+    fallback_models: list[str] = field(default_factory=list)  # tried in order if the primary fails
 
     @classmethod
     def from_env(cls) -> BrainConfig:
@@ -169,8 +200,10 @@ class BrainConfig:
             vision = False
         else:
             raise ConfigError(f"HBA_LLM_VISION must be auto/true/false, got {raw_vision!r}")
+        fallbacks = [m.strip() for m in (_env("LLM_FALLBACK_MODELS", "") or "").split(",") if m.strip()]
         return cls(
             model=_env("LLM_MODEL", "gpt-5-nano") or "gpt-5-nano",
+            fallback_models=fallbacks,
             api_key=key,
             base_url=base,
             temperature=float(_env("LLM_TEMPERATURE", "0.2") or "0.2"),
@@ -245,6 +278,12 @@ class AgentConfig:
     include_page_text_chars: int = 1_500
     screenshot_every_step: bool = False
     auto_use_skills: bool = True  # inject relevant skills into the system prompt
+    diff_snapshots: bool = True  # send only changed elements after the first step
+    result_schema: dict | None = None  # optional JSON schema for finish(data=...)
+    approval_policy: dict | str | None = None  # inline rules or path to a JSON policy
+    secrets_provider: str | None = "env"  # env|file|1password|vault|aws, None to disable
+    secrets_file: Path | None = None
+    secrets_prefix: str = ""
 
     # Admin-controlled instructions. File wins over inline text; "append" keeps
     # the agent mechanics, "override" replaces them entirely.
@@ -270,6 +309,12 @@ class AgentConfig:
             retries_per_step=_env_int("RETRIES_PER_STEP", 1),
             snapshot_max_elements=_env_int("SNAPSHOT_MAX_ELEMENTS", 150),
             screenshot_every_step=_env_bool("SCREENSHOT_EVERY_STEP", False),
+            diff_snapshots=_env_bool("DIFF_SNAPSHOTS", True),
+            approval_policy=_env_json("APPROVAL_POLICY"),
+            result_schema=_load_schema(_env_json("RESULT_SCHEMA")),
+            secrets_provider=_env("SECRETS_PROVIDER", "env") or None,
+            secrets_file=Path(_env("SECRETS_FILE")) if _env("SECRETS_FILE") else None,
+            secrets_prefix=_env("SECRETS_PREFIX", "") or "",
             system_prompt=_env("SYSTEM_PROMPT"),
             system_prompt_file=Path(prompt_file) if prompt_file else None,
             prompt_mode=prompt_mode,

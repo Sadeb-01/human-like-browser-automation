@@ -10,11 +10,13 @@ pointer still moves along a human-like curve to the element's centre.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import random
 import shutil
 import subprocess
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -130,6 +132,50 @@ _SNAPSHOT_JS = r"""
 """
 
 
+_MARK_JS = """
+(marks) => {
+  document.getElementById('hba-marks')?.remove();
+  const root = document.createElement('div');
+  root.id = 'hba-marks';
+  root.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:none';
+  for (const m of marks) {
+    const box = document.createElement('div');
+    box.style.cssText = `position:absolute;left:${m.x}px;top:${m.y}px;width:${m.w}px;height:${m.h}px;` +
+      'border:2px solid #ff0055;box-sizing:border-box;background:rgba(255,0,85,0.05)';
+    const label = document.createElement('span');
+    label.textContent = m.id;
+    label.style.cssText = 'position:absolute;left:-2px;top:-18px;background:#ff0055;color:#fff;' +
+      'font:bold 12px monospace;padding:1px 4px;border-radius:2px';
+    box.appendChild(label);
+    root.appendChild(box);
+  }
+  document.body.appendChild(root);
+  return marks.length;
+}
+"""
+
+_CLEAR_MARKS_JS = "() => { document.getElementById('hba-marks')?.remove(); return true; }"
+
+
+@dataclass
+class NetworkEntry:
+    """A JSON response the page fetched — usually cleaner than the DOM."""
+    url: str
+    method: str
+    status: int
+    body: Any
+    ts: float
+
+    def describe(self, max_chars: int = 1200) -> str:
+        try:
+            body = json.dumps(self.body, ensure_ascii=False)
+        except (TypeError, ValueError):
+            body = str(self.body)
+        if len(body) > max_chars:
+            body = body[:max_chars] + " …"
+        return f"[{self.status}] {self.method} {self.url}\n{body}"
+
+
 @dataclass
 class Element:
     id: int
@@ -182,6 +228,49 @@ class Snapshot:
                 return el
         raise BrowserError(f"Element [{element_id}] is not in the current snapshot")
 
+    def _header(self, open_tabs: int = 1) -> list[str]:
+        lines = [f"URL: {self.url}", f"Title: {self.title}"]
+        if self.scroll:
+            lines.append(
+                f"Scroll: y={self.scroll.get('y', 0)} of {self.scroll.get('pageHeight', 0)} "
+                f"| viewport {self.viewport.get('width')}x{self.viewport.get('height')}"
+            )
+        if self.dialog:
+            lines.append(f"DIALOG OPEN: [{self.dialog.get('type')}] {self.dialog.get('message')!r}")
+        return lines
+
+    def render_diff(self, previous: Snapshot) -> tuple[str, float]:
+        """Render only what changed since ``previous``.
+
+        Returns the text and the fraction of elements that changed, so the caller
+        can fall back to a full render when the page was rewritten.
+        """
+        prev_by_id = {e.id: e for e in previous.elements}
+        cur_by_id = {e.id: e for e in self.elements}
+        changed = [e for e in self.elements if e.id not in prev_by_id or e.describe() != prev_by_id[e.id].describe()]
+        removed = [i for i in prev_by_id if i not in cur_by_id]
+        stable = [e for e in self.elements if e not in changed]
+        ratio = len(changed) / max(len(self.elements), 1)
+
+        lines = self._header()
+        if self.url != previous.url:
+            lines.append("(page changed)")
+        lines.append(f"Changed since last step: {len(changed)} of {len(self.elements)}")
+        for el in changed:
+            lines.append("  " + el.describe())
+        if removed:
+            lines.append("Removed: " + ", ".join(f"[{i}]" for i in removed))
+        if stable:
+            lines.append(f"Unchanged ({len(stable)}), still clickable by id:")
+            for element in stable[:80]:
+                lines.append(f"  [{element.id}] {element.name[:40]}")
+            if len(stable) > 80:
+                lines.append(f"  …{len(stable) - 80} more unchanged")
+        if self.text and self.text != previous.text:
+            snippet = " ".join(self.text.split())
+            lines.append("Page text: " + (snippet[:800] + " …" if len(snippet) > 800 else snippet))
+        return "\n".join(lines), ratio
+
     def render(self, max_text: int = 1500) -> str:
         """Compact, token-efficient description for the model."""
         lines = [f"URL: {self.url}", f"Title: {self.title}"]
@@ -227,6 +316,7 @@ class BrowserSession:
         self._humanizer: CDPHumanizer | None = None
         self._dialog: dict[str, Any] | None = None
         self._downloads: list[Path] = []
+        self._network: deque[NetworkEntry] = deque(maxlen=self.config.network_log_size)
         self._started = False
         self._proxy = self.config.proxy
 
@@ -305,6 +395,8 @@ class BrowserSession:
         self._page = await self._context.new_page()
         self._page.on("dialog", self._handle_dialog)
         self._page.on("download", self._handle_download)
+        if self.config.capture_network:
+            self._page.on("response", self._handle_response)
 
         self._humanizer = build_humanizer(
             self._page,
@@ -383,6 +475,42 @@ class BrowserSession:
             asyncio.ensure_future(action)
         except Exception as exc:  # pragma: no cover
             system_logger.warning("Could not resolve dialog: %s", exc)
+
+    def _handle_response(self, response) -> None:
+        """Record JSON responses so the agent can read data instead of scraping it."""
+        try:
+            content_type = (response.headers or {}).get("content-type", "")
+            if "json" not in content_type.lower():
+                return
+            length = int((response.headers or {}).get("content-length", 0) or 0)
+            if length > self.config.network_max_body_bytes:
+                return
+        except Exception:  # pragma: no cover - malformed headers
+            return
+
+        async def _store() -> None:
+            try:
+                body = await response.json()
+            except Exception:
+                return
+            self._network.append(
+                NetworkEntry(
+                    url=response.url,
+                    method=response.request.method,
+                    status=response.status,
+                    body=body,
+                    ts=time.time(),
+                )
+            )
+
+        asyncio.ensure_future(_store())
+
+    def network_entries(self, limit: int = 10, url_contains: str = "") -> list[NetworkEntry]:
+        entries = [e for e in self._network if url_contains.lower() in e.url.lower()]
+        return entries[-limit:]
+
+    def clear_network(self) -> None:
+        self._network.clear()
 
     def _handle_download(self, download) -> None:
         target_dir = Path("./downloads")
@@ -581,6 +709,23 @@ class BrowserSession:
         path.parent.mkdir(parents=True, exist_ok=True)
         await self.page.screenshot(path=str(path), full_page=full_page)
         return path
+
+    async def screenshot_with_marks(self, snapshot: Snapshot, quality: int = 70) -> bytes:
+        """Screenshot with numbered boxes matching the element ids.
+
+        A vision model clicks far more accurately when the id it is told about is
+        visibly drawn on the element it must click.
+        """
+        visible = [e for e in snapshot.elements if e.in_viewport][: self.config.max_marks]
+        marks = [{"id": e.id, "x": e.x - e.w / 2, "y": e.y - e.h / 2, "w": e.w, "h": e.h} for e in visible]
+        try:
+            await self.page.evaluate(_MARK_JS, marks)
+            return await self.screenshot_bytes(quality=quality)
+        finally:
+            try:
+                await self.page.evaluate(_CLEAR_MARKS_JS)
+            except Exception:  # pragma: no cover - page may have navigated
+                pass
 
     async def screenshot_bytes(self, quality: int = 70, full_page: bool = False) -> bytes:
         """JPEG screenshot bytes, sized for a vision model rather than an archive."""

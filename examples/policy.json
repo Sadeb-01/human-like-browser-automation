@@ -1,0 +1,8 @@
+{
+  "default": "allow",
+  "rules": [
+    {"action": "deny", "element": "(?i)\\b(delete|remove) (account|everything)\\b", "reason": "destructive"},
+    {"action": "approve", "tool": "click", "element": "(?i)\\b(pay|purchase|checkout|place order|transfer)\\b", "reason": "spending money"},
+    {"action": "approve", "url": "bank\\.example\\.com", "reason": "financial site"}
+  ]
+}

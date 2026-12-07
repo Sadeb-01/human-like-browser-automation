@@ -59,6 +59,12 @@ def _build_config(args: argparse.Namespace) -> AgentConfig:
         config.prompt_mode = args.prompt_mode
     if getattr(args, "vision", None) is not None:
         config.brain.supports_vision = args.vision
+    if getattr(args, "schema", None):
+        config.result_schema = json.loads(Path(args.schema).read_text(encoding="utf-8"))
+    if getattr(args, "approval_policy", None):
+        config.approval_policy = args.approval_policy
+    if getattr(args, "fallback_models", None):
+        config.brain.fallback_models = [m.strip() for m in args.fallback_models.split(",") if m.strip()]
     return config
 
 
@@ -87,6 +93,9 @@ async def _run(args: argparse.Namespace) -> int:
             result = await agent.run(args.goal, start_url=args.url)
     finally:
         await agent.aclose()
+
+    if getattr(args, "result_out", None):
+        Path(args.result_out).write_text(json.dumps(result.to_dict(), indent=2) + "\n", encoding="utf-8")
 
     if args.json:
         print(json.dumps(result.to_dict(), indent=2))
@@ -194,6 +203,110 @@ def _doctor(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+async def _fanout(args: argparse.Namespace) -> int:
+    from hba.fanout import FanoutItem, run_many, summarize
+
+    goals = list(args.goal or [])
+    if args.goals_file:
+        goals += [line.strip() for line in Path(args.goals_file).read_text().splitlines() if line.strip()]
+    if not goals:
+        print("Give at least one goal (positional, repeated --goal, or --goals-file)")
+        return 2
+    items = [FanoutItem(goal, args.url) for goal in goals]
+    results = await run_many(items, _build_config(args), concurrency=args.concurrency)
+    payload = summarize(results)
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        for item, result in zip(items, results, strict=True):
+            print(f"{'OK  ' if result.success else 'FAIL'} {item.label[:50]:<50} {result.summary[:80]}")
+        print(f"\n{payload['succeeded']}/{payload['total']} succeeded")
+    return 0 if payload["failed"] == 0 else 1
+
+
+async def _replay(args: argparse.Namespace) -> int:
+    from hba.replay import replay
+
+    report = await replay(args.trace, _build_config(args), start_url=args.start_url)
+    print(json.dumps(report.to_dict(), indent=2))
+    return 0 if report.failed == 0 else 1
+
+
+def _schedule(args: argparse.Namespace) -> int:
+    from hba.scheduler import Schedule, ScheduleStore
+
+    store = ScheduleStore(args.file)
+    if args.action == "add":
+        store.add(Schedule(name=args.name, cron=args.cron, goal=args.goal, start_url=args.url))
+        print(f"Saved schedule {args.name!r}")
+    elif args.action == "remove":
+        print("Removed" if store.remove(args.name) else f"No schedule {args.name!r}")
+    elif args.action == "list":
+        if not store.schedules:
+            print("No schedules yet.")
+        for item in store.schedules:
+            status = "enabled" if item.enabled else "paused"
+            print(f"{item.name:<20} {item.cron:<15} [{status}] last={item.last_run or '-'} "
+                  f"({item.last_status or '-'}) {item.goal[:50]}")
+    elif args.action == "run":
+        item = store.get(args.name)
+        if item is None:
+            print(f"No schedule {args.name!r}")
+            return 1
+        config = _build_config(args)
+
+        async def go() -> int:
+            from hba.scheduler import run_schedule
+
+            result = await run_schedule(item, config)
+            store.save()
+            print(json.dumps(result.to_dict(), indent=2))
+            return 0 if result.success else 1
+
+        return asyncio.run(go())
+    return 0
+
+
+async def _scheduler(args: argparse.Namespace) -> int:
+    from hba.scheduler import ScheduleStore, run_forever
+
+    store = ScheduleStore(args.file)
+    print(f"Watching {len(store.schedules)} schedule(s) in {args.file}; Ctrl-C to stop")
+    try:
+        await run_forever(store, _build_config(args), poll_seconds=args.interval)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    return 0
+
+
+def _serve(args: argparse.Namespace) -> int:
+    from hba.api import serve
+
+    serve(_build_config(args), host=args.host, port=args.port)
+    return 0
+
+
+def _sandbox_run(args: argparse.Namespace) -> int:
+    from hba.runner import SandboxSpec, build_command, describe_isolation
+
+    spec = SandboxSpec(
+        goal=args.goal,
+        start_url=args.url,
+        image=args.image,
+        network=args.network,
+        allow_domains=args.allow_domain or [],
+        run_dir=Path(args.run_dir) if args.run_dir else None,
+    )
+    command = build_command(spec)
+    if args.dry_run:
+        print(describe_isolation())
+        print(" ".join(command))
+        return 0
+    import subprocess
+
+    return subprocess.run(command, check=False).returncode
+
+
 def _add_prompt_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--system-prompt", help="Inline admin instructions")
     parser.add_argument("--system-prompt-file", help="File with admin instructions (wins over inline)")
@@ -220,6 +333,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--allow-private", action="store_true", help="Permit localhost/private IPs")
     run.add_argument("--yes", action="store_true", help="Auto-approve confirmation prompts")
     run.add_argument("--json", action="store_true", help="Machine-readable result")
+    run.add_argument("--schema", help="JSON schema the finish(data=...) result must match")
+    run.add_argument("--approval-policy", help="JSON file with approval rules")
+    run.add_argument("--fallback-models", help="Comma-separated models to try when the primary fails")
+    run.add_argument("--result-out", help="Write the result JSON to this file")
     _add_prompt_flags(run)
     run.set_defaults(func=_run)
 
@@ -232,6 +349,9 @@ def build_parser() -> argparse.ArgumentParser:
     resume.add_argument("--allow-private", action="store_true")
     resume.add_argument("--yes", action="store_true")
     resume.add_argument("--json", action="store_true")
+    resume.add_argument("--schema")
+    resume.add_argument("--approval-policy")
+    resume.add_argument("--result-out")
     _add_prompt_flags(resume)
     resume.set_defaults(func=_run)
 
@@ -247,6 +367,58 @@ def build_parser() -> argparse.ArgumentParser:
     models.add_argument("--model", help="Mark this model as current")
     models.set_defaults(func=_models)
 
+    fanout = sub.add_parser("fanout", help="Run independent goals in parallel browsers")
+    fanout.add_argument("goal", nargs="*", help="Goals (one per task)")
+    fanout.add_argument("--goal", action="append", help="Repeatable goal flag")
+    fanout.add_argument("--goals-file", help="One goal per line")
+    fanout.add_argument("--url", help="Start URL for every task")
+    fanout.add_argument("--concurrency", type=int, default=3)
+    fanout.add_argument("--model")
+    fanout.add_argument("--allow-private", action="store_true")
+    fanout.add_argument("--json", action="store_true")
+    fanout.set_defaults(func=_fanout)
+
+    replay = sub.add_parser("replay", help="Re-execute a recorded trace")
+    replay.add_argument("trace", help="Path to trace.jsonl")
+    replay.add_argument("--start-url")
+    replay.add_argument("--allow-private", action="store_true")
+    replay.set_defaults(func=_replay)
+
+    schedule = sub.add_parser("schedule", help="Manage cron schedules")
+    schedule.add_argument("action", choices=["add", "list", "remove", "run"])
+    schedule.add_argument("--file", default="schedules.json")
+    schedule.add_argument("--name")
+    schedule.add_argument("--cron", help='5-field cron, e.g. "0 7 * * *"')
+    schedule.add_argument("--goal")
+    schedule.add_argument("--url")
+    schedule.add_argument("--model")
+    schedule.add_argument("--allow-private", action="store_true")
+    schedule.set_defaults(func=_schedule)
+
+    scheduler = sub.add_parser("scheduler", help="Run the schedule daemon")
+    scheduler.add_argument("--file", default="schedules.json")
+    scheduler.add_argument("--interval", type=float, default=30.0)
+    scheduler.add_argument("--model")
+    scheduler.add_argument("--allow-private", action="store_true")
+    scheduler.set_defaults(func=_scheduler)
+
+    serve_cmd = sub.add_parser("serve", help="Start the HTTP API and live console")
+    serve_cmd.add_argument("--host", default="127.0.0.1")
+    serve_cmd.add_argument("--port", type=int, default=8000)
+    serve_cmd.add_argument("--model")
+    serve_cmd.add_argument("--allow-private", action="store_true")
+    serve_cmd.set_defaults(func=_serve)
+
+    sandbox = sub.add_parser("sandbox-run", help="Run a task in a hardened Docker container")
+    sandbox.add_argument("goal")
+    sandbox.add_argument("--url")
+    sandbox.add_argument("--image", default="hba-agent:latest")
+    sandbox.add_argument("--network", default="bridge")
+    sandbox.add_argument("--allow-domain", action="append")
+    sandbox.add_argument("--run-dir")
+    sandbox.add_argument("--dry-run", action="store_true")
+    sandbox.set_defaults(func=_sandbox_run)
+
     doctor = sub.add_parser("doctor", help="Check the environment")
     doctor.set_defaults(func=_doctor)
     return parser
@@ -255,7 +427,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     _load_env()
     args = build_parser().parse_args(argv)
-    if args.command in {"run", "resume", "models"}:
+    if args.command in {"run", "resume", "models", "fanout", "replay", "scheduler"}:
         return asyncio.run(args.func(args))
     return args.func(args)
 

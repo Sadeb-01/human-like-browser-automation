@@ -19,7 +19,10 @@ from hba.browser import BrowserSession, Snapshot
 from hba.errors import ActionError, HBAError, SafetyViolation
 from hba.logging_setup import system_logger
 from hba.memory import Memory
+from hba.policy import ApprovalPolicy
 from hba.safety import SafetyGuard
+from hba.schema import validate
+from hba.secrets import SecretStore
 from hba.skills import Skill, SkillRegistry
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -259,6 +262,42 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "network_log",
+            "description": "List XHR/fetch responses the page made; often cleaner data than the DOM.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url_contains": {"type": "string"},
+                    "limit": {"type": "integer", "description": "Most recent N, default 10"},
+                    "include_body": {"type": "boolean", "description": "Include response bodies (JSON)"},
+                    "clear": {"type": "boolean", "description": "Clear the log afterwards"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "type_secret",
+            "description": (
+                "Type a named secret into a field without ever seeing its value. "
+                "Secrets come from the configured vault (env/file/1password/vault/aws)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "element_id": {"type": "integer"},
+                    "name": {"type": "string", "description": "Secret name, e.g. GITHUB_PASSWORD"},
+                    "submit": {"type": "boolean"},
+                },
+                "required": ["element_id", "name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "ask_human",
             "description": "Stop and ask the operator for information (credentials, CAPTCHA, a decision).",
             "parameters": {
@@ -278,6 +317,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "properties": {
                     "summary": {"type": "string", "description": "The answer, with concrete results"},
                     "success": {"type": "boolean"},
+                    "data": {
+                        "type": "object",
+                        "description": "Structured result; must match the configured result schema",
+                    },
                 },
                 "required": ["summary", "success"],
             },
@@ -310,6 +353,9 @@ class ToolExecutor:
         safety: SafetyGuard,
         task_id: str,
         human: HumanHook | None = None,
+        secrets: SecretStore | None = None,
+        policy: ApprovalPolicy | None = None,
+        result_schema: dict[str, Any] | None = None,
     ) -> None:
         self.browser = browser
         self.memory = memory
@@ -317,6 +363,9 @@ class ToolExecutor:
         self.safety = safety
         self.task_id = task_id
         self.human = human
+        self.secrets = secrets
+        self.policy = policy
+        self.result_schema = result_schema
         self.plan: list[str] = []
         self.current_step: int = 0
         self.snapshot: Snapshot | None = None
@@ -329,6 +378,8 @@ class ToolExecutor:
             "select_option": self._select_option,
             "upload_file": self._upload_file,
             "run_js": self._run_js,
+            "network_log": self._network_log,
+            "type_secret": self._type_secret,
             "extract_text": self._extract_text,
             "screenshot": self._screenshot,
             "wait": self._wait,
@@ -352,7 +403,13 @@ class ToolExecutor:
         started = time.monotonic()
         try:
             self.safety.check_action()
-            if not await self.safety.confirm(name, args):
+            decision = self._policy_decision(name, args or {})
+            if decision is not None and not decision.allowed:
+                return Observation(False, f"Blocked by approval policy: {decision.reason}", name)
+            policy_approval = decision is not None and decision.needs_approval
+            if (policy_approval or name in self.safety.config.confirm_tools) and not await self.safety.confirm(
+                name, args, force=policy_approval
+            ):
                 return Observation(False, f"Action {name} requires operator confirmation and was denied", name)
             observation = await handler(args or {})
         except SafetyViolation as exc:
@@ -367,6 +424,20 @@ class ToolExecutor:
         observation.data.setdefault("duration_ms", int((time.monotonic() - started) * 1000))
         system_logger.info("Tool %s -> %s: %s", name, "ok" if observation.ok else "error", observation.text[:200])
         return observation
+
+    def _policy_decision(self, name: str, args: dict[str, Any]):
+        if self.policy is None:
+            return None
+        element_name = None
+        if "element_id" in args:
+            try:
+                element = self._require_element(int(args["element_id"]))
+                element_name = f"{element.role} {element.name}"
+            except (HBAError, KeyError, TypeError, ValueError):
+                element_name = None
+        page = getattr(self.browser, "page", None)
+        url = getattr(page, "url", None) if page is not None else None
+        return self.policy.evaluate(name, element_name, url)
 
     # ------------------------------------------------------------------ page tools
     async def _navigate(self, args: dict[str, Any]) -> Observation:
@@ -423,6 +494,34 @@ class ToolExecutor:
         if len(text) > 4000:
             text = text[:4000] + " …[truncated]"
         return Observation(True, f"JavaScript result: {text}", data={"result": result})
+
+    async def _network_log(self, args: dict[str, Any]) -> Observation:
+        entries = self.browser.network_entries(
+            limit=int(args.get("limit", 10)), url_contains=str(args.get("url_contains", ""))
+        )
+        include_body = bool(args.get("include_body", False))
+        lines = [e.describe(max_chars=2000) if include_body else e.describe(max_chars=0) for e in entries]
+        if bool(args.get("clear", False)):
+            self.browser.clear_network()
+        if not lines:
+            return Observation(True, "No captured network responses", data={"entries": []})
+        return Observation(
+            True,
+            f"{len(lines)} captured response(s):\n" + "\n".join(lines),
+            data={"entries": [{"url": e.url, "status": e.status} for e in entries]},
+        )
+
+    async def _type_secret(self, args: dict[str, Any]) -> Observation:
+        element_id = int(args["element_id"])
+        name = str(args.get("name", "")).strip()
+        if not name:
+            return Observation(False, "Secret name is required")
+        if self.secrets is None:
+            return Observation(False, "No secret provider configured; use type_text instead")
+        element = self._require_element(element_id)
+        value = self.secrets.get(name)
+        await self.browser.fill(element_id, value, submit=bool(args.get("submit", False)))
+        return Observation(True, f"Typed secret {name!r} (***) into [{element_id}] {element.name!r}")
 
     async def _extract_text(self, args: dict[str, Any]) -> Observation:
         element_id = args.get("element_id")
@@ -527,7 +626,22 @@ class ToolExecutor:
     async def _finish(self, args: dict[str, Any]) -> Observation:
         summary = str(args.get("summary", "")).strip() or "Task finished"
         success = bool(args.get("success", True))
-        return Observation(True, summary, finished=True, data={"success": success, "summary": summary})
+        payload = args.get("data")
+        if self.result_schema is not None:
+            if payload is None:
+                return Observation(
+                    False,
+                    "This task has a result schema: call finish again with a 'data' object matching it.",
+                )
+            problems = validate(payload, self.result_schema)
+            if problems:
+                return Observation(
+                    False, "Result does not match the schema:\n- " + "\n- ".join(problems[:20])
+                )
+        data: dict[str, Any] = {"success": success, "summary": summary}
+        if payload is not None:
+            data["result"] = payload
+        return Observation(True, summary, finished=True, data=data)
 
     # ------------------------------------------------------------------ helpers
     def _require_element(self, element_id: int):

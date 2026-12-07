@@ -122,9 +122,13 @@ class SafetyGuard:
     def check_action(self) -> None:
         self.limiter.check()
 
-    async def confirm(self, tool: str, args: dict) -> bool:
-        """Ask the operator before a sensitive action; deny if no hook is set."""
-        if tool not in self.config.confirm_tools:
+    async def confirm(self, tool: str, args: dict, force: bool = False) -> bool:
+        """Ask the operator before a sensitive action; deny if no hook is set.
+
+        ``force`` lets an approval policy request confirmation for a tool that is
+        not in the static confirm_tools list.
+        """
+        if tool not in self.config.confirm_tools and not force:
             return True
         if self._confirm is None:
             system_logger.warning("Denied %s: confirmation required but no handler configured", tool)
