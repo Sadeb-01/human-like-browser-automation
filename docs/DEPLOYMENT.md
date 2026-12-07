@@ -1,76 +1,131 @@
-# Deployment and Upgrade Guide: Human-Like Browser Automation
+# Deployment
 
-This guide outlines the professional infrastructure and advanced techniques required to deploy the human-like browser automation system to a production environment and upgrade its capabilities for maximum scale and stealth.
-
-## 1. Production Infrastructure (The "Home")
-
-To run a non-headless (headed) browser on a server without a physical monitor, you must implement a virtual display environment. This allows the browser to render "headfully" in memory while appearing to the operating system as if it is displayed on a real screen.
-
-### Virtual Display Stack
-The system now includes **built-in Xvfb integration**. The `BrowserController` can automatically manage the Xvfb process, eliminating the need for manual setup.
-
-- **Xvfb (X Virtual Framebuffer):** Creates a virtual display in system memory. This is the most critical component for running headed browsers on a VPS.
-- **Fluxbox or Openbox:** (Recommended) A lightweight window manager to handle browser windows within the virtual display.
-- **x11vnc & noVNC:** (Optional) Allows you to remotely view the virtual display in your own browser for debugging and monitoring.
-
-To enable the built-in Xvfb support, set the following environment variables:
+## 1. Local machine
 
 ```bash
-export USE_XVFB=true
-export XVFB_DISPLAY=:99
-export XVFB_WIDTH=1920
-export XVFB_HEIGHT=1080
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e .
+python -m playwright install chromium
+hba doctor
 ```
 
-| Component | Recommendation | Purpose |
-| :--- | :--- | :--- |
-| **Hosting** | High-performance VPS (e.g., DigitalOcean, AWS EC2, Hetzner) | Provides dedicated resources for rendering and AI processing. |
-| **OS** | Ubuntu 22.04 or 24.04 LTS | Standard, stable environment with broad library support. |
-| **Memory** | Minimum 4GB RAM (8GB+ recommended) | Headed browsers and VLMs are memory-intensive. |
-| **GPU** | Optional (NVIDIA T4 or better) | Accelerates VLM inference if running DeepSeek locally. |
+`hba doctor` checks Python, the Playwright package, the Chromium build, the model
+key, the database and Xvfb, and prints one line per check.
 
-## 2. Advanced Stealth Upgrades (The "Cloak")
+## 2. Server (headless)
 
-To maintain high reputation and avoid bans in production, the following upgrades are recommended for the "Identity" layer.
+Any 2 vCPU / 4 GB Linux host runs headless Chromium comfortably. Install the
+browser's system libraries:
 
-### Professional Networking
-- **Rotating Residential Proxies:** Move from static proxies to a pool of millions of residential IPs. Providers like **Bright Data**, **Oxylabs**, or **Smartproxy** offer backconnect gateways that rotate the IP for every session.
-- **Mobile Proxies (4G/5G):** For the highest level of trust, use mobile proxies. These carry the highest reputation as they are shared by thousands of real users on cellular networks.
+```bash
+sudo python3 -m playwright install-deps chromium
+python3 -m playwright install chromium
+```
 
-### Hardware Spoofing (Deep Integration)
-- **Canvas & WebGL Noise:** Beyond simple spoofing, implement "noise" injection into Canvas and WebGL rendering. This creates a unique, but non-suspicious, hardware fingerprint for every session.
-- **Font Fingerprint Randomization:** Randomize the list of available system fonts and their rendering metrics to prevent tracking via font-based fingerprinting.
+Run under systemd:
 
-## 3. Deployment Workflow (The "Launch")
+```ini
+# /etc/systemd/system/hba-task.service
+[Unit]
+Description=HBA task
+After=network-online.target
 
-The best method for deploying this system is using **Docker** with a specialized configuration that supports X11 forwarding.
+[Service]
+Type=oneshot
+User=agent
+WorkingDirectory=/opt/hba
+EnvironmentFile=/opt/hba/.env
+ExecStart=/opt/hba/.venv/bin/hba run "TASK GOAL" --url https://example.com --yes
+TimeoutStartSec=1800
+```
 
-### Docker Deployment Steps
-The system is fully containerized. To deploy:
+For a queue of tasks, drive `hba run` from cron, a job runner, or your own worker
+that imports `hba.Agent`.
 
-1.  **Configure Environment:** Create a `.env` file with your `DEEPSEEK_API_KEY` and other settings.
-2.  **Build and Run:** Use Docker Compose to build and start the container:
-    ```bash
-    docker-compose up --build -d
-    ```
-3.  **Volume Management:** The `docker-compose.yml` automatically maps `./screenshots` and `./logs` to ensure your data is persistent across container restarts.
-4.  **Xvfb Handling:** The container includes a built-in Xvfb server that starts automatically via the `entrypoint.sh` script, providing the necessary graphical environment for human-like input simulation.
+## 3. Headed runs on a server (Xvfb)
 
-## 4. Feature Upgrades (The "Evolution")
+Some sites behave differently when `navigator.webdriver` and headless hints are
+absent; a headed browser on a virtual display is the closest to a real user.
 
-To take the system to the next level, consider implementing these advanced features:
+```bash
+sudo apt-get install -y xvfb
+export HBA_HEADLESS=false
+export HBA_USE_XVFB=true
+hba run "..." --url https://example.com --headed
+```
 
-| Feature | Description | Benefit |
-| :--- | :--- | :--- |
-| **Visual OCR Fallback** | Use Tesseract or EasyOCR if the VLM fails to read specific text. | Increases reliability in complex UI scenarios. |
-| **Human-Like Audio** | Simulate AudioContext noise and realistic audio hardware profiles. | Bypasses advanced audio-based fingerprinting. |
-| **Self-Correction Logic** | AI-driven error recovery that re-analyzes the page when stuck. | Allows the agent to handle unexpected pop-ups or layout changes. |
-| **Local VLM Hosting** | Run DeepSeek-VL2 locally using vLLM or Ollama. | Reduces latency and eliminates API costs at scale. |
+`BrowserSession` starts Xvfb on `HBA_XVFB_DISPLAY` (default `:99`) and terminates
+it on close. Config validation refuses `use_xvfb` with `headless=true`, because
+that combination silently does nothing.
 
-## 5. Maintenance and Auditing
+To watch the session, add `x11vnc` and `noVNC` against the same display.
 
-- **Log Rotation:** Implement professional log management (e.g., ELK stack or simple `logrotate`) to handle the large volume of data generated by browser sessions.
-- **Reputation Monitoring:** Regularly check the reputation of your proxy IPs and browser fingerprints using tools like **BrowserLeaks** or **Pixelscan**.
-- **Automated Testing:** Set up a CI/CD pipeline on GitHub to test the automation against a suite of "canary" websites whenever the code is updated.
+## 4. Docker
 
-> "Deployment is not a one-time event but an ongoing process of refinement. The most successful automation systems are those that constantly adapt their 'Identity' to match the evolving landscape of anti-bot technologies."
+```bash
+docker compose build
+docker compose run --rm agent run "Find the Pro plan price" --url https://example.com --yes
+```
+
+The image is `mcr.microsoft.com/playwright/python`, which already contains Chromium
+and its libraries. Data lives in `./data` (memory database, runs, screenshots) and
+`./skills` is mounted read-write so learned skills persist.
+
+For headed runs inside the container, set `HBA_HEADLESS=false HBA_USE_XVFB=true`
+and keep `shm_size: 1gb` (already set).
+
+## 5. Proxies
+
+Single proxy:
+
+```bash
+export HBA_PROXY=http://user:pass@host:8080
+```
+
+Pool (rotation is applied by the browser launcher per session):
+
+```bash
+export HBA_PROXY_POOL=http://a:1,http://b:2,http://c:3
+```
+
+Proxy credentials are redacted from logs. Residential or mobile proxies are a
+procurement decision, not a technical one — check that the provider's terms and the
+target site's terms permit your use case.
+
+## 6. Monitoring
+
+Every run writes `runs/<task_id>/trace.jsonl`: one line per step with the URL,
+element count, tool calls, arguments, observations and token usage. Screenshots go
+to the same directory when `--screenshot` is set.
+
+Useful signals:
+
+- `steps` near `HBA_MAX_STEPS` — the model is looping; raise the model quality or
+  tighten the goal.
+- `tokens` per step climbing — snapshots are too large; lower
+  `HBA_SNAPSHOT_MAX_ELEMENTS` or `HBA_INCLUDE_PAGE_TEXT_CHARS`.
+- Repeated identical tool calls — the page is not changing; check for a modal or a
+  login wall.
+
+## 7. Cost control
+
+Snapshots dominate input tokens. Levers, in order of effect:
+
+1. `HBA_SNAPSHOT_MAX_ELEMENTS` (default 150) — most pages need fewer.
+2. `HBA_INCLUDE_PAGE_TEXT_CHARS` (default 1500) — set to 0 when element names
+   already carry the information.
+3. `HBA_HISTORY_MAX_CHARS` (default 24000) — old tool output is trimmed first.
+4. A cheaper model for routine runs, a stronger one for hard tasks.
+
+A typical login or extraction run costs 5–10k tokens.
+
+## 8. Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `Executable doesn't exist ... chrome-headless-shell` | Playwright updated, browser not downloaded | `python -m playwright install chromium` in the same venv |
+| `Refusing to navigate to private address` | Safety default | Add the host to `HBA_ALLOWED_DOMAINS`, or set `HBA_BLOCK_PRIVATE_NETWORKS=false` for local tests only |
+| Click times out | Element covered by an overlay or dialog | The dialog policy auto-dismisses; otherwise scroll or re-snapshot |
+| `Blocked by safety policy: Rate limit` | `HBA_MAX_ACTIONS_PER_MINUTE` | Raise it for fast internal sites |
+| Agent repeats the same action | Model not noticing failure | Use a stronger model; check the trace for the observation it received |
+| `ask_human` in unattended mode | No human hook configured | Answer in the task text, or wire a `human` callback |

@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "human-like-browser-automation"
+version = "1.0.0"
+description = "An autonomous, human-like browser agent with persistent memory, a skills system and a safety layer"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Neovault Ventures" }]
+keywords = ["browser-automation", "agent", "llm", "playwright", "ai"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: POSIX :: Linux",
+]
+dependencies = [
+  "playwright>=1.40",
+  "openai>=1.30",
+  "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+ocr = ["easyocr>=1.7", "pillow>=10"]
+osinput = ["pyautogui>=0.9.54"]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.4"]
+
+[project.scripts]
+hba = "hba.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["hba*"]
+
+[tool.setuptools.package-data]
+hba = ["fingerprint.js"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-q"
+markers = ["llm: requires a live LLM endpoint"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]

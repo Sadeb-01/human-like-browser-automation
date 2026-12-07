@@ -1,42 +1,23 @@
-# Use the official Playwright image as the base
-FROM mcr.microsoft.com/playwright/python:v1.40.0-jammy
+# Playwright's image already ships Chromium, its system libraries and Python.
+FROM mcr.microsoft.com/playwright/python:v1.49.0-jammy
 
-# Set environment variables
-ENV PYTHONDONTWRITEBYTECODE 1
-ENV PYTHONUNBUFFERED 1
-ENV DISPLAY=:99
-ENV USE_XVFB=true
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1
 
-# Install system dependencies for Xvfb, Tkinter, and EasyOCR
-RUN apt-get update && apt-get install -y \
-    xvfb \
-    python3-tk \
-    python3-dev \
-    libx11-dev \
-    libxkbcommon-x11-0 \
-    libgbm1 \
-    libasound2 \
+# Xvfb is only needed for headed runs (HBA_USE_XVFB=true).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends xvfb \
     && rm -rf /var/lib/apt/lists/*
 
-# Set working directory
 WORKDIR /app
 
-# Copy requirements and install dependencies
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY pyproject.toml README.md ./
+COPY hba ./hba
+RUN pip install . && mkdir -p /app/runs /app/screenshots /app/.hba
 
-# Install Playwright browsers
-RUN playwright install chromium
+COPY skills ./skills
 
-# Copy the rest of the application code
-COPY . .
-
-# Create directory for screenshots
-RUN mkdir -p screenshots
-
-# Command to run the application
-# We use a shell script to start Xvfb and then run the orchestrator
-RUN echo '#!/bin/bash\nXvfb :99 -screen 0 1920x1080x24 &\npython3 orchestrator.py' > /app/entrypoint.sh
-RUN chmod +x /app/entrypoint.sh
-
-ENTRYPOINT ["/app/entrypoint.sh"]
+# The entrypoint is the CLI, not a hard-coded script: `docker run ... run "goal" --url ...`
+ENTRYPOINT ["python", "-m", "hba"]
+CMD ["--help"]
