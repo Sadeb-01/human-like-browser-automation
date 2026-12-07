@@ -63,8 +63,52 @@ class Brain:
                 base_url=self.config.base_url,
                 timeout=self.config.timeout_s,
                 max_retries=0,  # retries handled here so they are logged
+                organization=self.config.organization or None,
+                project=self.config.project or None,
             )
         return self._client
+
+    # ------------------------------------------------------------------ discovery
+    async def list_models(self) -> list[dict[str, Any]]:
+        """Return the endpoint's model catalog, or [] if it does not expose one."""
+        client = self._get_client()
+        try:
+            page = await client.models.list()
+        except Exception as exc:  # noqa: BLE001 - not every gateway implements /models
+            system_logger.warning("Model listing unavailable: %s", str(exc)[:200])
+            return []
+
+        items = getattr(page, "data", None)
+        if items is None:  # async iterator form
+            items = [item async for item in page]
+        return [self._model_info(item) for item in items]
+
+    @staticmethod
+    def _model_info(item: Any) -> dict[str, Any]:
+        caps = getattr(item, "capabilities", None) or {}
+        if not isinstance(caps, dict):
+            caps = getattr(caps, "model_dump", lambda: {})()
+        extra = getattr(item, "model_extra", None) or {}
+        vision = caps.get("supports_vision", extra.get("capabilities", {}).get("supports_vision"))
+        return {
+            "id": getattr(item, "id", ""),
+            "owned_by": getattr(item, "owned_by", "") or "",
+            "supports_vision": bool(vision) if vision is not None else None,
+            "context_window": getattr(item, "context_window", None) or extra.get("context_window"),
+        }
+
+    async def detect_vision(self) -> bool:
+        """Ask the endpoint whether the configured model accepts images."""
+        models = await self.list_models()
+        for model in models:
+            if model["id"] == self.config.model:
+                supported = model.get("supports_vision")
+                if supported is None:
+                    system_logger.info("Catalog has no vision flag for %s; assuming text-only", self.config.model)
+                    return False
+                return bool(supported)
+        system_logger.info("Model %s not in the catalog; assuming text-only", self.config.model)
+        return False
 
     # ------------------------------------------------------------------ calls
     async def decide(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> Decision:

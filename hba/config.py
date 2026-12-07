@@ -90,6 +90,8 @@ class BrowserConfig:
 
     screenshots_dir: Path = Path("./screenshots")
     screenshot_on_step: bool = False
+    # JPEG quality for per-step screenshots sent to a vision model.
+    screenshot_quality: int = 70
     # How to answer alert/confirm/prompt dialogs: "dismiss" (safe default) or
     # "accept". The outcome is recorded in the next snapshot either way.
     dialog_policy: str = "dismiss"
@@ -132,6 +134,7 @@ class BrowserConfig:
             use_os_input=_env_bool("USE_OS_INPUT", False),
             screenshots_dir=Path(_env("SCREENSHOTS_DIR", "./screenshots") or "./screenshots"),
             screenshot_on_step=_env_bool("SCREENSHOT_ON_STEP", False),
+            screenshot_quality=_env_int("SCREENSHOT_QUALITY", 70),
             dialog_policy=_env("DIALOG_POLICY", "dismiss") or "dismiss",
         )
 
@@ -147,13 +150,25 @@ class BrainConfig:
     max_tokens: int = 2048
     timeout_s: float = 120.0
     max_retries: int = 3
-    supports_vision: bool = False  # attach screenshots when the model can read them
+    # None = auto-detect from the endpoint's /models catalog.
+    supports_vision: bool | None = None
     reasoning_effort: str | None = None  # forwarded for OpenAI-family models
+    organization: str | None = None  # OpenAI org id
+    project: str | None = None  # OpenAI project id
 
     @classmethod
     def from_env(cls) -> BrainConfig:
         key = _env("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
         base = _env("LLM_BASE_URL") or os.getenv("OPENAI_API_BASE")
+        raw_vision = (_env("LLM_VISION", "auto") or "auto").strip().lower()
+        if raw_vision in {"auto", ""}:
+            vision: bool | None = None
+        elif raw_vision in _TRUE:
+            vision = True
+        elif raw_vision in _FALSE:
+            vision = False
+        else:
+            raise ConfigError(f"HBA_LLM_VISION must be auto/true/false, got {raw_vision!r}")
         return cls(
             model=_env("LLM_MODEL", "gpt-5-nano") or "gpt-5-nano",
             api_key=key,
@@ -162,8 +177,10 @@ class BrainConfig:
             max_tokens=_env_int("LLM_MAX_TOKENS", 2048),
             timeout_s=float(_env("LLM_TIMEOUT_S", "120") or "120"),
             max_retries=_env_int("LLM_MAX_RETRIES", 3),
-            supports_vision=_env_bool("LLM_VISION", False),
+            supports_vision=vision,
             reasoning_effort=_env("LLM_REASONING_EFFORT"),
+            organization=_env("LLM_ORGANIZATION"),
+            project=_env("LLM_PROJECT"),
         )
 
 
@@ -229,6 +246,12 @@ class AgentConfig:
     screenshot_every_step: bool = False
     auto_use_skills: bool = True  # inject relevant skills into the system prompt
 
+    # Admin-controlled instructions. File wins over inline text; "append" keeps
+    # the agent mechanics, "override" replaces them entirely.
+    system_prompt: str | None = None
+    system_prompt_file: Path | None = None
+    prompt_mode: str = "append"
+
     browser: BrowserConfig = field(default_factory=BrowserConfig)
     brain: BrainConfig = field(default_factory=BrainConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
@@ -237,12 +260,19 @@ class AgentConfig:
 
     @classmethod
     def from_env(cls) -> AgentConfig:
+        prompt_file = _env("SYSTEM_PROMPT_FILE")
+        prompt_mode = (_env("PROMPT_MODE", "append") or "append").strip().lower()
+        if prompt_mode not in {"append", "override"}:
+            raise ConfigError(f"HBA_PROMPT_MODE must be append or override, got {prompt_mode!r}")
         return cls(
             max_steps=_env_int("MAX_STEPS", 30),
             max_runtime_s=_env_int("MAX_RUNTIME_S", 900),
             retries_per_step=_env_int("RETRIES_PER_STEP", 1),
             snapshot_max_elements=_env_int("SNAPSHOT_MAX_ELEMENTS", 150),
             screenshot_every_step=_env_bool("SCREENSHOT_EVERY_STEP", False),
+            system_prompt=_env("SYSTEM_PROMPT"),
+            system_prompt_file=Path(prompt_file) if prompt_file else None,
+            prompt_mode=prompt_mode,
             browser=BrowserConfig.from_env(),
             brain=BrainConfig.from_env(),
             memory=MemoryConfig.from_env(),

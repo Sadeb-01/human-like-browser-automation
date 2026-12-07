@@ -582,5 +582,11 @@ class BrowserSession:
         await self.page.screenshot(path=str(path), full_page=full_page)
         return path
 
+    async def screenshot_bytes(self, quality: int = 70, full_page: bool = False) -> bytes:
+        """JPEG screenshot bytes, sized for a vision model rather than an archive."""
+        return await self.page.screenshot(
+            type="jpeg", quality=max(10, min(quality, 95)), full_page=full_page
+        )
+
     async def current_url(self) -> str:
         return self.page.url

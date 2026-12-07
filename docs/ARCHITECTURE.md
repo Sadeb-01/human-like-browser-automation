@@ -9,7 +9,8 @@
 | `hba/browser.py` | Browser lifecycle, Xvfb, proxy, snapshots, element-id actions, tabs, dialogs, downloads |
 | `hba/humanize.py` | Bezier pointer paths, keystroke timing; CDP or OS-level backends |
 | `hba/fingerprint.js` | Seeded, stable canvas/WebGL/text-metric patches |
-| `hba/brain.py` | OpenAI-compatible client, tool-call parsing, retries, compaction helper |
+| `hba/prompts.py` | Admin prompt composition (append/override) + runtime blocks |
+| `hba/brain.py` | OpenAI-compatible client, tool calls, retries, model catalog, vision detection |
 | `hba/tools.py` | 18 tool schemas + executor; every tool returns an `Observation` |
 | `hba/memory.py` | SQLite: tasks, steps, facts (FTS5), skills |
 | `hba/skills.py` | Skill model, Markdown parsing, registry, persistence |
@@ -40,6 +41,13 @@ indexed so `recall` works across sessions.
 steps. The agent can read one into context, follow it, and write a new one after
 solving a novel task. No code execution, no prompt injection surface beyond text the
 operator already reviewed.
+
+**Admin instructions are data, not code.** A prompt file replaces or extends the
+operating rules; the runtime blocks are always appended so a custom prompt cannot
+accidentally break tool use.
+
+**Vision is additive.** Screenshots attach as JPEG data URLs only when the model's
+catalog says it accepts images, so a text-only model costs nothing extra.
 
 **Stealth must be stable.** The previous implementation produced different canvas
 pixels on every read, which is itself a fingerprint. The noise stream is seeded per

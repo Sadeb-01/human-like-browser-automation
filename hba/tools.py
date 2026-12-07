@@ -108,6 +108,30 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "upload_file",
+            "description": "Attach a local file to a file input element. Requires confirmation.",
+            "parameters": {
+                "type": "object",
+                "properties": {"element_id": {"type": "integer"}, "path": {"type": "string"}},
+                "required": ["element_id", "path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_js",
+            "description": "Evaluate JavaScript in the page and return the result. Requires confirmation.",
+            "parameters": {
+                "type": "object",
+                "properties": {"script": {"type": "string"}},
+                "required": ["script"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "extract_text",
             "description": "Read text from an element, or the whole page when no id is given.",
             "parameters": {
@@ -303,6 +327,8 @@ class ToolExecutor:
             "press_key": self._press_key,
             "scroll": self._scroll,
             "select_option": self._select_option,
+            "upload_file": self._upload_file,
+            "run_js": self._run_js,
             "extract_text": self._extract_text,
             "screenshot": self._screenshot,
             "wait": self._wait,
@@ -378,6 +404,25 @@ class ToolExecutor:
         value = str(args["value"])
         await self.browser.select_option(element_id, value)
         return Observation(True, f"Selected {value!r} in [{element_id}]")
+
+    async def _upload_file(self, args: dict[str, Any]) -> Observation:
+        element_id = int(args["element_id"])
+        path = Path(str(args.get("path", "")))
+        if not path.exists():
+            return Observation(False, f"File not found: {path}")
+        self._require_element(element_id)
+        await self.browser.upload(element_id, str(path))
+        return Observation(True, f"Uploaded {path.name} to [{element_id}]")
+
+    async def _run_js(self, args: dict[str, Any]) -> Observation:
+        script = str(args.get("script", "")).strip()
+        if not script:
+            return Observation(False, "Empty script")
+        result = await self.browser.evaluate(script)
+        text = json.dumps(result, ensure_ascii=False, default=str)
+        if len(text) > 4000:
+            text = text[:4000] + " …[truncated]"
+        return Observation(True, f"JavaScript result: {text}", data={"result": result})
 
     async def _extract_text(self, args: dict[str, Any]) -> Observation:
         element_id = args.get("element_id")

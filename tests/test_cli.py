@@ -48,3 +48,17 @@ def test_doctor_reports_lines(tmp_path, monkeypatch, capsys):
     assert "playwright package" in out
     assert "memory db" in out
     assert code in (0, 1)
+
+
+def test_prompt_flags_parse():
+    args = build_parser().parse_args(
+        ["run", "x", "--system-prompt-file", "p.md", "--prompt-mode", "override", "--no-vision"]
+    )
+    assert args.system_prompt_file == "p.md"
+    assert args.prompt_mode == "override"
+    assert args.vision is False
+
+
+def test_models_subcommand_exists():
+    args = build_parser().parse_args(["models"])
+    assert args.command == "models"

@@ -30,6 +30,8 @@ INDEX = """<!doctype html>
   <button id="alert" onclick="alert('hello')">Show alert</button>
   <button id="later" onclick="setTimeout(function(){document.getElementById('late').textContent='Loaded after delay'}, 400)">Load later</button>
   <p id="late">Not loaded</p>
+  <label for="doc">Upload document</label>
+  <input id="doc" type="file" name="doc" />
   <button id="newtab" onclick="window.open('/files','_blank')">Open new tab</button>
 </body></html>
 """

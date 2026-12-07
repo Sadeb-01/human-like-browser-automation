@@ -105,6 +105,63 @@ makes it autonomous.
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module map and design
 decisions, and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for running it on a server.
 
+## Admin prompts
+
+An operator can set the agent's instructions globally, without touching code:
+
+```bash
+export HBA_SYSTEM_PROMPT_FILE=./prompts/admin.md
+export HBA_PROMPT_MODE=append     # or "override" to replace the built-in rules
+```
+
+A file wins over `HBA_SYSTEM_PROMPT`, so ops can edit policy and restart rather
+than redeploy. In `append` mode your text is prepended to the agent's operating
+rules; in `override` mode it replaces them. Either way the runtime blocks (current
+plan, skills index, vision note) are still appended, so a custom prompt never has
+to re-explain the mechanics.
+
+```bash
+hba run "..." --system-prompt-file prompts/admin.md --prompt-mode override
+```
+
+## Vision
+
+Point the agent at a vision-capable model and it reasons over the DOM **and** a
+JPEG screenshot of the viewport each turn:
+
+```bash
+export HBA_LLM_MODEL=gpt-4.1            # or any vision-capable model
+export HBA_LLM_VISION=auto              # ask the endpoint's catalog
+hba models                              # shows which models accept images
+```
+
+`auto` reads `capabilities.supports_vision` from the endpoint's `/models` catalog;
+`true` forces attachment, `false` keeps it text-only. Screenshots are JPEG at
+`HBA_SCREENSHOT_QUALITY` (70 by default) to keep token cost near 1k per step.
+
+## Using any OpenAI model or gateway
+
+The brain speaks plain Chat Completions with tool calling, so anything
+OpenAI-compatible works:
+
+```bash
+# OpenAI
+HBA_LLM_BASE_URL=https://api.openai.com/v1 HBA_LLM_MODEL=gpt-5
+
+# Azure OpenAI (deployment name as the model)
+HBA_LLM_BASE_URL=https://<resource>.openai.azure.com/openai/v1 HBA_LLM_MODEL=<deployment>
+
+# OpenRouter / Groq / Together / Fireworks
+HBA_LLM_BASE_URL=https://openrouter.ai/api/v1 HBA_LLM_MODEL=anthropic/claude-sonnet-4
+
+# Local
+HBA_LLM_BASE_URL=http://localhost:11434/v1 HBA_LLM_MODEL=qwen2.5:32b
+```
+
+`HBA_LLM_ORGANIZATION` and `HBA_LLM_PROJECT` are forwarded for OpenAI billing
+scoping. `hba models` lists what the endpoint actually serves, including the vision
+flag, so you can pick without guessing.
+
 ## Memory and skills
 
 Memory lives in `.hba/memory.db` (tasks, steps, facts, skills). Facts are
@@ -159,7 +216,7 @@ manager, never in task text that gets logged.
 ## Tests
 
 ```bash
-pytest                      # 71 tests: unit, browser, and end-to-end agent runs
+pytest                      # 98 tests: unit, browser, and end-to-end agent runs
 pytest -m llm               # optional live-model smoke test (needs a key)
 ruff check hba tests
 ```

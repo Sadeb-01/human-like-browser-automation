@@ -21,30 +21,10 @@ from hba.config import AgentConfig
 from hba.errors import BrainError, HBAError, SafetyViolation, TaskFailed
 from hba.logging_setup import configure_logging, reset_run_id, set_run_id, system_logger
 from hba.memory import Memory
+from hba.prompts import PromptBuilder
 from hba.safety import SafetyGuard
 from hba.skills import SkillRegistry
 from hba.tools import TOOL_SCHEMAS, HumanHook, Observation, ToolExecutor
-
-SYSTEM_PROMPT = """\
-You are an autonomous browser agent. You control one Chromium browser through tools and \
-complete web tasks end to end without a human watching.
-
-How you see: every turn you receive a page snapshot — URL, scroll position and a list of \
-interactive elements, each with an id like [12]. Act on those ids; never guess coordinates.
-
-Rules:
-1. One or two tool calls per turn, then look at the fresh snapshot before deciding again.
-2. If an element you need is not in the snapshot, scroll or wait — do not invent ids.
-3. After typing, submitting or clicking, check the result in the next snapshot before claiming success.
-4. When you learn a durable fact (a price, an id, a URL, a credential location), call remember.
-5. If the same action fails twice, change strategy: re-snapshot, scroll, try another element, or go back.
-6. For a CAPTCHA, a login wall or missing credentials, call ask_human instead of guessing.
-7. Call finish only when the goal is achieved or proven impossible, and put the concrete result \
-(numbers, names, URLs) in the summary — not a description of what you did.
-
-{plan_block}{skills_block}
-Available skills are listed above; call use_skill before following one.
-"""
 
 
 @dataclass
@@ -95,6 +75,10 @@ class Agent:
         self.safety = SafetyGuard(self.config.safety, confirm=confirm)
         self.human = human
         self._owns_browser = browser is None
+        self.prompt_builder = PromptBuilder(
+            self.config.system_prompt, self.config.system_prompt_file, self.config.prompt_mode
+        )
+        self._vision = bool(self.config.brain.supports_vision)
 
     # ------------------------------------------------------------------ public API
     async def run(
@@ -124,7 +108,8 @@ class Agent:
         steps_taken = 0
         result: RunResult | None = None
 
-        system_logger.info("Task %s started: %s", task_id, goal)
+        self._vision = await self._resolve_vision()
+        system_logger.info("Task %s started: %s (vision=%s)", task_id, goal, self._vision)
         try:
             await self.browser.start()
             if start_url:
@@ -156,6 +141,8 @@ class Agent:
                     observation_text += f"\nScreenshot: {shot}"
 
                 messages = self._build_messages(history, observation_text, executor)
+                if self._vision:
+                    await self._attach_screenshot(messages)
                 decision = await self.brain.decide(messages, TOOL_SCHEMAS)
                 steps_taken = step
 
@@ -258,17 +245,40 @@ class Agent:
             system_logger.info("Resumed task with %d prior steps", len(resumed_from))
         return history
 
+    async def _resolve_vision(self) -> bool:
+        """Use the configured flag, or ask the endpoint when it is set to auto."""
+        configured = self.config.brain.supports_vision
+        if configured is not None:
+            return configured
+        if isinstance(self.brain, Brain):
+            try:
+                return await self.brain.detect_vision()
+            except Exception as exc:  # noqa: BLE001 - capability probing must not break a run
+                system_logger.warning("Vision detection failed: %s", exc)
+        return False
+
+    async def _attach_screenshot(self, messages: list[dict[str, Any]]) -> None:
+        """Attach the current viewport to the last user turn as a JPEG data URL."""
+        import base64
+
+        image = await self.browser.screenshot_bytes(quality=self.config.browser.screenshot_quality)
+        data_url = "data:image/jpeg;base64," + base64.b64encode(image).decode()
+        text = messages[-1]["content"]
+        messages[-1] = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": text},
+                {"type": "image_url", "image_url": {"url": data_url, "detail": "auto"}},
+            ],
+        }
+
     def _system_prompt(self, executor: ToolExecutor) -> str:
-        plan_block = ""
-        if executor.plan:
-            plan_block = "\nCurrent plan:\n" + "\n".join(
-                f"{i}. {s}" + ("  <- current" if i == executor.current_step else "")
-                for i, s in enumerate(executor.plan, 1)
-            ) + "\n"
-        skills_block = ""
-        if self.config.auto_use_skills:
-            skills_block = "\nSkills available:\n" + self.skills.render_index() + "\n"
-        return SYSTEM_PROMPT.format(plan_block=plan_block, skills_block=skills_block)
+        return self.prompt_builder.build(
+            plan=executor.plan,
+            current_step=executor.current_step,
+            skills_index=self.skills.render_index() if self.config.auto_use_skills else None,
+            vision=self._vision,
+        )
 
     def _build_messages(
         self, history: list[dict[str, Any]], observation: str, executor: ToolExecutor
